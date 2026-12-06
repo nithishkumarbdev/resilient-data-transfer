@@ -90,14 +90,37 @@ public final class TransferProcessor {
         metrics.close();
     }
 
-    /** Registers a new transfer, or returns the existing one if this metadata was already seen (idempotent resend). */
+    private static final int MAX_FILENAME_LENGTH = 255; // typical filesystem limit
+    private static final long MAX_TOTAL_SIZE = 10L * 1024 * 1024 * 1024; // 10 GB -- generous, not unbounded
+
+    /**
+     * Registers a new transfer, or returns the existing one if this
+     * metadata was already seen (idempotent resend).
+     *
+     * SECURITY: filename comes straight from the network, over any of
+     * TCP/TLS/UDP -- it must never be trusted to build a filesystem path
+     * without validation. A client-supplied "../../etc/cron.d/x" would
+     * otherwise let a remote peer write outside outputDir entirely. This
+     * check runs once, here, so all three transports get it for free
+     * rather than each needing its own copy.
+     */
     public TransferState registerOrGetTransfer(FileMetadata metadata, String transport) throws IOException {
         TransferState existing = transfers.get(metadata.getTransferId());
         if (existing != null) {
             return existing;
         }
 
+        validateMetadata(metadata);
+
         Path outputPath = outputDir.resolve(metadata.getFilename());
+        // Defense in depth: even after the string-level checks above, confirm
+        // the resolved path still lands inside outputDir before it's ever
+        // opened for writing. Catches anything an exotic encoding might slip
+        // past the simpler checks.
+        if (!outputPath.normalize().startsWith(outputDir.normalize())) {
+            throw new IOException("Rejected filename resolves outside the output directory: " + metadata.getFilename());
+        }
+
         TransferState state = new TransferState(metadata.getTransferId(), metadata.getFilename(),
                 metadata.getTotalSize(), metadata.getTotalChunks(), metadata.getFileChecksum(), outputPath,
                 metadata.getChunkSize(), transport);
@@ -222,6 +245,31 @@ public final class TransferProcessor {
         return new CompletionResult(true, match,
                 match ? "integrity check passed (" + state.filename + ")"
                       : "integrity check FAILED -- file checksum mismatch on " + state.filename);
+    }
+
+    private static void validateMetadata(FileMetadata metadata) throws IOException {
+        String filename = metadata.getFilename();
+        if (filename == null || filename.isBlank()) {
+            throw new IOException("Rejected metadata: blank filename");
+        }
+        if (filename.length() > MAX_FILENAME_LENGTH) {
+            throw new IOException("Rejected metadata: filename exceeds " + MAX_FILENAME_LENGTH + " characters");
+        }
+        if (filename.contains("..") || filename.contains("/") || filename.contains("\\") || filename.contains("\u0000")) {
+            throw new IOException("Rejected metadata: filename must be a plain name, not a path (" + filename + ")");
+        }
+        if (metadata.getTotalSize() < 0 || metadata.getTotalSize() > MAX_TOTAL_SIZE) {
+            throw new IOException("Rejected metadata: total_size out of range (" + metadata.getTotalSize() + ")");
+        }
+        if (metadata.getTotalChunks() < 0) {
+            throw new IOException("Rejected metadata: negative total_chunks");
+        }
+        if (metadata.getChunkSize() <= 0 && metadata.getTotalChunks() > 0) {
+            // chunk_size of 0 would make every chunk's offset (sequence_number * chunk_size)
+            // collapse to 0, silently overwriting chunk 0 with every later chunk -- reject
+            // rather than let that corrupt the output file.
+            throw new IOException("Rejected metadata: chunk_size must be positive when total_chunks > 0");
+        }
     }
 
     public TransferState getTransferState(String transferId) { return transfers.get(transferId); }

@@ -191,31 +191,38 @@ public class TransferServer {
         TransferMessage firstMessage = TransferMessage.parseFrom(firstFrame);
 
         TransferState state;
-        if (firstMessage.hasMetadata()) {
-            state = processor.registerOrGetTransfer(firstMessage.getMetadata(), "TCP");
-        } else if (firstMessage.hasResumeRequest()) {
-            state = handleResumeRequest(firstMessage.getResumeRequest(), out);
-            if (state == null) {
-                // Server has no record of this transfer_id (its own WAL never
-                // saw it, e.g. it crashed before ever durably logging the
-                // FileMetadata). The client's resume logic is designed to
-                // respond to a -1 ResumeResponse by sending fresh FileMetadata
-                // on THIS SAME connection -- so keep reading rather than
-                // closing here, or that follow-up metadata has nowhere to land.
-                byte[] nextFrame = FramingUtils.readFrame(in);
-                if (nextFrame == null) {
-                    return new TransferResult(false,
-                            "resume requested for unknown transfer_id, and no follow-up metadata arrived", null);
+        try {
+            if (firstMessage.hasMetadata()) {
+                state = processor.registerOrGetTransfer(firstMessage.getMetadata(), "TCP");
+            } else if (firstMessage.hasResumeRequest()) {
+                state = handleResumeRequest(firstMessage.getResumeRequest(), out);
+                if (state == null) {
+                    // Server has no record of this transfer_id (its own WAL never
+                    // saw it, e.g. it crashed before ever durably logging the
+                    // FileMetadata). The client's resume logic is designed to
+                    // respond to a -1 ResumeResponse by sending fresh FileMetadata
+                    // on THIS SAME connection -- so keep reading rather than
+                    // closing here, or that follow-up metadata has nowhere to land.
+                    byte[] nextFrame = FramingUtils.readFrame(in);
+                    if (nextFrame == null) {
+                        return new TransferResult(false,
+                                "resume requested for unknown transfer_id, and no follow-up metadata arrived", null);
+                    }
+                    TransferMessage nextMessage = TransferMessage.parseFrom(nextFrame);
+                    if (!nextMessage.hasMetadata()) {
+                        return new TransferResult(false,
+                                "expected fresh metadata after an unknown-transfer resume response", null);
+                    }
+                    state = processor.registerOrGetTransfer(nextMessage.getMetadata(), "TCP");
                 }
-                TransferMessage nextMessage = TransferMessage.parseFrom(nextFrame);
-                if (!nextMessage.hasMetadata()) {
-                    return new TransferResult(false,
-                            "expected fresh metadata after an unknown-transfer resume response", null);
-                }
-                state = processor.registerOrGetTransfer(nextMessage.getMetadata(), "TCP");
+            } else {
+                return new TransferResult(false, "first message on a connection must be metadata or resume_request", null);
             }
-        } else {
-            return new TransferResult(false, "first message on a connection must be metadata or resume_request", null);
+        } catch (IOException rejected) {
+            // registerOrGetTransfer's own validation (filename/path-traversal,
+            // size/chunk sanity) failed -- a clean rejection, not a crash.
+            AppLog.warn("metadata_rejected", "reason", String.valueOf(rejected.getMessage()));
+            return new TransferResult(false, "rejected: " + rejected.getMessage(), null);
         }
 
         return receiveChunks(state, in);
@@ -300,6 +307,23 @@ public class TransferServer {
         com.nithish.filetransfer.api.ManagementApiServer api = new com.nithish.filetransfer.api.ManagementApiServer(server, fim);
         api.start(Integer.parseInt(args[2]));
         AppLog.info("api_start", "http_port", args[2]);
+
+        // Graceful shutdown on SIGTERM / normal JVM exit. Order matters: stop
+        // accepting new work first (API, UDP, TCP/TLS), then close the
+        // WAL/metrics (inside server.stop() via TransferProcessor.close()),
+        // then stop FIM last since it has no dependents. WAL appends are
+        // already fsynced per record, so no committed data is at risk even
+        // if this hook never runs (e.g. SIGKILL) -- this is about releasing
+        // sockets/file handles and flushing the metrics publisher cleanly,
+        // not about protecting durability.
+        Runtime.getRuntime().addShutdownHook(new Thread(() -> {
+            AppLog.info("server_shutdown_started");
+            try { api.stop(); } catch (Exception e) { AppLog.warn("shutdown_error", "component", "api", "reason", String.valueOf(e)); }
+            try { udpServer.stop(); } catch (Exception e) { AppLog.warn("shutdown_error", "component", "udp", "reason", String.valueOf(e)); }
+            try { server.stop(); } catch (Exception e) { AppLog.warn("shutdown_error", "component", "tcp", "reason", String.valueOf(e)); }
+            try { fim.stop(); } catch (Exception e) { AppLog.warn("shutdown_error", "component", "fim", "reason", String.valueOf(e)); }
+            AppLog.info("server_shutdown_complete");
+        }, "shutdown-hook"));
 
         Thread.currentThread().join();
     }
