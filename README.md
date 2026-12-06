@@ -1,4 +1,222 @@
-# Resilient File Transfer — Phase 1
+# Resilient File Transfer System
+
+A Java system for transferring files over a custom Protobuf-based protocol, built to explore reliability problems in order: message framing, crash-safe resumable transfer (write-ahead log), file integrity monitoring, a management API, multiple transports (TCP, TLS, UDP with application-level reliability), and observability/deployment artifacts for AWS.
+
+This is a personal engineering project and an independent implementation of standard techniques. It is not a reproduction of any company's system.
+
+## Final status at a glance
+
+| Feature | Status | Evidence |
+|---|---|---|
+| Protobuf transfer + framing | PASS | `TransferIntegrationTest` (6), e2e script |
+| TCP transfer | PASS | tests + e2e step 2 |
+| WAL (append, checksum, replay, truncated/corrupt tail) | PASS | `WalTest` (4) + recovery tests |
+| Crash recovery (`kill -9`) + resume | PASS | `ResumeAndRecoveryTest` (4), e2e step 7 (real SIGKILL, real restart, SHA-256 match) |
+| File integrity monitoring | PASS | `FileIntegrityMonitorTest` (10), e2e step 6 |
+| HTTP management API | PASS | `ManagementApiServerTest` (8), e2e step 5 |
+| UDP with ACK/retry/duplicate/out-of-order handling | PASS | `UdpTransferTest` (8), e2e step 4 |
+| TLS (TLSv1.3, cert + hostname verification) | PASS | `TlsTransferTest` (10), e2e step 3 |
+| Path-traversal / metadata validation | PASS | `SecurityRegressionTest` (5) — fixed a real bug found this phase |
+| Metrics wiring + structured logging (local) | PASS | `MetricsIntegrationTest` (4), `AppLogTest` (3), `MetricsPublisherFactoryTest` (2) |
+| Graceful shutdown on SIGTERM | PASS (manual) | Verified with a real SIGTERM; not an automated test |
+| Benchmarks | PASS (measured, with caveats below) | `docs/performance_benchmark_results.csv`, `docs/benchmark_results.md` |
+| Maven build (`mvn test`) | NOT VERIFIED | Maven Central is unreachable in the dev environment; all tests were run via `javac` + the JUnit Platform console launcher instead |
+| GitHub Actions CI | IMPLEMENTED / NOT EXECUTED | `.github/workflows/ci.yml` is valid YAML; it has never run on GitHub |
+| Docker | IMPLEMENTED / NOT EXECUTED | `Dockerfile`, `docker-compose.yml`; no Docker daemon was available |
+| AWS infrastructure (Terraform, IAM, systemd, deploy script) | IMPLEMENTED / NOT EXECUTED | Syntax/structure validated locally only; nothing was applied to AWS |
+| `CloudWatchMetricsPublisher` | IMPLEMENTED / NOT EXECUTED | Never compiled or run (no AWS SDK in the dev environment) |
+| CloudWatch Agent, dashboard, alarms | IMPLEMENTED / NOT EXECUTED | Written as config/Terraform, never loaded |
+| Resource limits | PARTIAL | Filename/size/chunk-size validation only — see Limitations |
+
+**Nothing in this repository has been verified on real AWS.** Statuses of PASS mean "executed locally with real output"; they never mean "verified in the cloud."
+
+## Architecture (as actually implemented)
+
+```text
+                         CLIENTS
+          +-----------------+------------------+
+          |                 |                  |
+        HTTP            TCP / TLS             UDP
+          |                 |                  |
+          v                 v                  v
+   ManagementApiServer  TransferServer   UdpTransferServer
+   (read-only, JDK      (length-prefix   (one datagram =
+    HttpServer)          framing)         one message; ACK/retry)
+          |                 |                  |
+          |                 +--------+---------+
+          |                          |
+          |                          v
+          |                  TransferProcessor      <- one shared instance:
+          |            (validate, chunk commit,        transfers map, WAL, FIM hooks,
+          |             completion check)              MetricsPublisher
+          |                  |              |
+          |                  v              v
+          |                 WAL        FileIntegrityMonitor
+          |         (fsync before ack)   (WatchService, baseline,
+          |                  |            event log, debounce)
+          |                  v                    |
+          |            File storage               |
+          |                                       |
+          +------ reads live state from ----------+
+                                     |
+                                     v
+                     MetricsPublisher + AppLog (stdout / file)
+                                     |
+                     LoggingMetricsPublisher (default, local)
+                     CloudWatchMetricsPublisher (optional, AWS — unexecuted)
+```
+
+TLS is not a separate transport: `SSLServerSocket.accept()` returns an `SSLSocket`, which is a `Socket`, so the same connection-handling code serves both plain and TLS connections on separate ports.
+
+## Phase progression
+
+1. **Protobuf + TCP.** Length-prefix framing (TCP is a byte stream), chunking, per-chunk and whole-file SHA-256.
+2. **WAL + crash recovery.** A chunk is acknowledged only after its bytes are fsynced and a `WalChunkCommitted` record is fsynced. On restart the WAL is replayed to rebuild per-transfer state; the resume point is the highest *contiguous* committed chunk.
+3. **File integrity monitoring.** SHA-256 baseline, `WatchService` monitoring with a 250 ms debounce, append-only event log, and an explicit "known transfer activity" mechanism so legitimate transfers don't raise violations.
+4. **HTTP API, UDP, TLS.** Read-only management API; UDP with stop-and-wait reliability; TLS using standard `javax.net.ssl` with hostname verification explicitly enabled.
+5. **AWS artifacts.** Metrics/logging abstraction (tested locally), plus Terraform/IAM/systemd/CloudWatch Agent artifacts (not executed).
+6. **Hardening.** Security review, end-to-end script, benchmarks, Docker/CI artifacts, graceful shutdown.
+
+## Bugs found by testing along the way
+
+Each of these was found by a test or a real failure run, not by inspection alone:
+
+- **Path traversal (found this phase, security).** `FileMetadata.filename` from the network was passed straight into `outputDir.resolve(...)`, so a remote peer could write outside the output directory over TCP, TLS or UDP. Fixed once in `TransferProcessor` (reject path separators, `..`, NUL, over-long names, plus a resolved-path containment check). Verified with a real exploit-style test.
+- **Zero `chunk_size` collapsing offsets.** A client declaring `chunk_size = 0` would make every chunk write to offset 0. Now rejected.
+- **Resume protocol bug.** After reporting "unknown transfer" to a `ResumeRequest`, the server closed the connection although the client sends fresh metadata on the same connection. Found via a real `kill -9` + TLS run; fixed with a deterministic regression test.
+- **FIM race.** The event was recorded before the baseline was updated, so a poller could see the event but a stale baseline. Reordered in four places.
+- **Test-side races** (checking results before the server finished processing; fixed-port reuse) were fixed in the tests, not the production code.
+
+## Local setup
+
+Requirements: JDK 17+ (developed on 21), `protoc`, `curl`, `keytool` (ships with the JDK).
+
+```bash
+# Maven path (intended; NOT verified in the dev environment — see status table)
+mvn -B test
+
+# The path actually used during development (no Maven access):
+mkdir -p target/generated-sources/protobuf target/classes
+protoc --proto_path=proto --java_out=target/generated-sources/protobuf proto/transfer.proto
+find src/main/java target/generated-sources/protobuf -name '*.java' | grep -v CloudWatchMetricsPublisher > sources.txt
+javac -cp protobuf-java.jar:gson.jar -d target/classes @sources.txt
+# CloudWatchMetricsPublisher is excluded above only because the AWS SDK jar was unavailable.
+```
+
+Run the server (ports are positional: TCP, output dir, HTTP, UDP; TLS is enabled via environment variables):
+
+```bash
+./generate-dev-certs.sh ./certs          # dev-only certificates, gitignored
+TLS_ENABLED=true TLS_PORT=9443 \
+TLS_KEYSTORE_PATH=./certs/server-keystore.p12 TLS_KEYSTORE_PASSWORD=changeit \
+APP_LOG_PATH=./logs/application.log \
+java -cp "target/classes:lib/*" com.nithish.filetransfer.TransferServer 9000 ./data 8080 9001
+```
+
+Configuration is environment variables plus the four positional ports; `.env.example` lists them.
+
+## Testing
+
+**Latest full-suite results (JUnit Platform console launcher, 1 vCPU container):** 64 tests found, 0 skipped. Of 17 full-suite runs during this phase, 16 had 0 failures and 1 had a single failing test that I could not identify (the failing run's detail was not captured, and 14 consecutive reruns afterward were clean). Earlier phases saw timing-related flakiness in tests that poll for server-side completion; each identified case was fixed, but this unidentified one means the suite should not be described as perfectly deterministic. A full run takes about 18 s.
+
+| Test class | Tests |
+|---|---|
+| `TransferIntegrationTest` | 6 |
+| `WalTest` | 4 |
+| `ResumeAndRecoveryTest` | 4 |
+| `FileIntegrityMonitorTest` | 10 |
+| `ManagementApiServerTest` | 8 |
+| `UdpTransferTest` | 8 |
+| `TlsTransferTest` | 10 |
+| `MetricsIntegrationTest` | 4 |
+| `MetricsPublisherFactoryTest` | 2 |
+| `AppLogTest` | 3 |
+| `SecurityRegressionTest` | 5 |
+
+**End-to-end script** (`scripts/e2e-demo.sh`, also the demo procedure): starts the real server with TCP+TLS+UDP+HTTP+FIM, transfers one file over each transport and checks SHA-256, checks `/transfers`, `/server`, modifies a transferred file and checks `/integrity/events`, then starts a slow transfer, `kill -9`s the server, restarts it, checks `/recovery`, lets the client resume, and checks SHA-256 and the log file. Latest run: all 13 checks passed.
+
+```bash
+APP_CP="target/classes:target/lib/*" ./scripts/e2e-demo.sh
+```
+
+**Not tested:** disk-full/write-error injection, a deleted destination file mid-transfer, FIM rename handling and rapid-modification storms, oversized HTTP requests, concurrent HTTP load, real network packet loss (UDP loss/duplication/ACK-loss were simulated with raw sockets on loopback), and a dedicated assertion that two interleaved transfers' WAL state never mix (the WAL benchmark recovered 5 transfers by count; the transfers map is keyed by `transfer_id`, but there is no explicit cross-contamination test).
+
+## Benchmarks
+
+Environment: Ubuntu 24.04 container, **1 vCPU**, ~3.9 GB RAM, OpenJDK 21.0.10, loopback networking, client and server in the same JVM. Single run per data point (not averaged, no JMH). Reproduce with `PerformanceBenchmark` and `JsonProtobufBenchmark` in `src/main/java/.../benchmark/`; output goes to `docs/`.
+
+**Transfer benchmark** (`docs/performance_benchmark_results.csv`):
+
+| Transport | File size | Duration | Throughput | Retries |
+|---|---|---|---|---|
+| TCP | 1 MB | 170 ms | 47.06 Mbps | 0 |
+| TCP | 10 MB | 508 ms | 157.48 Mbps | 0 |
+| TLS | 1 MB | 497 ms | 16.10 Mbps | 0 |
+| TLS | 10 MB | 571 ms | 140.11 Mbps | 0 |
+| UDP | 100 KB | 443 ms | 1.81 Mbps | 0 |
+| UDP | 500 KB | 452 ms | 8.85 Mbps | 0 |
+| WAL recovery | 5 completed transfers | 2 ms | | |
+| FIM baseline generation | 200 files | 26 ms | | |
+| FIM startup scan | 200 files | 36 ms | | |
+
+How to read these honestly:
+- TCP/TLS "duration" is the client-side send time, which ends when the client has written its bytes. UDP's duration includes a server-committed ACK per chunk. **TCP/TLS and UDP numbers are not comparable to each other.**
+- The 1 MB rows run first in their group and include JIT warm-up and (for TLS) the first handshake; the TLS-vs-TCP gap at 1 MB is mostly that, and at 10 MB the two are within ~10% on this single run. No general TLS overhead figure should be derived from this.
+- UDP timing at 100 KB and 500 KB is nearly flat (443 vs 452 ms), which suggests a fixed cost (startup/warm-up) dominates at these sizes; the UDP throughput figures should not be extrapolated.
+- Every chunk is fsynced twice (data file and WAL), so throughput here reflects durability cost on this container's disk.
+
+**JSON vs Protobuf** (`FileChunk` message; `docs/benchmark_results.md`; one run). Gson's default encoding of `byte[]` is a JSON array of numbers, not base64, so two JSON encodings are shown. (An earlier version of this benchmark's source comment wrongly claimed Gson base64-encodes by default; that was caught and corrected, and the base64 variant added.)
+
+| Chunk | Format | Payload | vs Protobuf | Serialize | Deserialize |
+|---|---|---|---|---|---|
+| 1 KB | Protobuf | 1,128 B | | 7.3 µs | 8.8 µs |
+| 1 KB | JSON, number array | 3,874 B | +243% | 191 µs | 142 µs |
+| 1 KB | JSON, base64 | 1,539 B | +36% | 8.3 µs | 15.3 µs |
+| 16 KB | Protobuf | 16,489 B | | 6.9 µs | 9.6 µs |
+| 16 KB | JSON, number array | 60,178 B | +265% | 1,789 µs | 1,265 µs |
+| 16 KB | JSON, base64 | 22,019 B | +34% | 43.8 µs | 39.6 µs |
+| 64 KB | Protobuf | 65,641 B | | 6.3 µs | 12.7 µs |
+| 64 KB | JSON, number array | 239,202 B | +264% | 6,689 µs | 4,898 µs |
+| 64 KB | JSON, base64 | 87,555 B | +33% | 130 µs | 168 µs |
+
+Protobuf timings vary run to run on this 1-core machine (e.g. 1 KB deserialize measured 6–9 µs across runs). The size result is deterministic (base64 adds ~33%); the timing ratios are indicative only. "Memory footprint" is not measured; the benchmark's `docs/benchmark_results.md` column is payload size × 1,000, a derived figure, not a heap measurement.
+
+## Docker and CI (written, not executed)
+
+`Dockerfile` (multi-stage; non-root runtime user; data and logs as volumes via `docker-compose.yml`) and `.github/workflows/ci.yml` (JDK 21, `mvn -B test`, then a Docker build) were not run: the dev environment had no Docker daemon and no GitHub access. The CI YAML parses; the equivalent compile and test steps were run locally with `javac` and the JUnit launcher, not with Maven. The first CI run will also be the first time `CloudWatchMetricsPublisher.java` is ever compiled, so expect to possibly fix that file then. The CI workflow does not need AWS.
+
+## AWS
+
+Everything under `terraform/`, `iam/`, `deploy/` and `CloudWatchMetricsPublisher.java` is **implemented but not executed**. Locally validated only: `terraform-config-inspect` parsed 12 resources with no diagnostics (not `terraform validate`/`plan`), JSON files parse with `jq`, `deploy.sh` passes `bash -n`. Verified locally for real: the metrics/logging code paths and the fallback to local logging when CloudWatch can't be used. Verified on real AWS: **nothing**. See "Phase 5" below for the verified/unverified breakdown.
+
+## Security
+
+Implemented and tested: filename/path validation shared by all transports; sanity checks on `total_size` (≤ 10 GB), `total_chunks`, `chunk_size`; TLSv1.3 with a real truststore and hostname verification enabled (verified by rejecting an untrusted cert and a mismatched hostname); no trust-all logic; secrets via environment variables only, none committed (scan found no keys; the only password literal is the throwaway `changeit` used by the benchmark's self-generated temp certificate); the HTTP API is read-only and validates path segments and enum filters.
+
+This is an engineering review, not a security audit.
+
+## Limitations
+
+- **Single node, no replication.** The WAL guarantees durability of acknowledged chunks on one machine's disk (subject to the OS/disk honoring fsync); it is not transactional or distributed.
+- **Connections are handled one at a time** (sequential accept loop; UDP single-threaded). A slow client blocks others. There is no concurrent-connection limit because there is no concurrency to limit.
+- **Incomplete resource limits.** No cap on HTTP request size, no cap on the number of chunks beyond the size limits, no per-client rate limiting, `transfer_id` length unchecked in the TCP path, and a stalled client can hold the sole connection indefinitely (no read timeout).
+- **No authentication or authorization** on any transport or on the HTTP API (HTTP is plaintext; TLS covers the transfer port only). TLS is server-authenticated only, no mutual TLS, dev certificates only.
+- **UDP** is stop-and-wait with no congestion control, so it is slow by design.
+- **Maven, Docker, CI and AWS paths are unexecuted** as described above.
+- Dependencies: Gson is used only by the benchmark and the AWS SDK only by `CloudWatchMetricsPublisher`; both are still declared in `pom.xml` and were not split into separate profiles.
+- Tests are not separated into unit/integration/e2e/AWS categories by Maven profile; no automated test requires AWS, but the separation is by convention, not by build configuration.
+
+## Intended release
+
+`v1.0.0` is the intended tag once the Maven build and CI have been run successfully on a machine with network access. No tag was created.
+
+---
+
+# Detailed phase notes
+
+The sections below are the per-phase notes written as the project was built, and are more detailed than the summary above. Where a claim here is older than the summary above, the summary above is the current one.
+
+## Phase 1 notes
 
 Java + Protobuf + TCP file sender/receiver, with application-level message
 framing, chunking, and checksum verification. This is Phase 1 of a larger
