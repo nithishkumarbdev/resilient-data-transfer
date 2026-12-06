@@ -17,3 +17,6 @@ terraform/.terraform.lock.hcl
 
 # Filled-in deployment config (real ports/passwords) -- deploy/app.env.template is the committed reference; the real one is not.
 deploy/app.env
+
+# Real local env file -- never commit
+.env

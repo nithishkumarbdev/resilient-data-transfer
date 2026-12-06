@@ -1,0 +1,28 @@
+# NOT RUN in this development environment -- no Docker daemon available
+# here. Reviewed and ready to run once you have Docker:
+#   docker compose up --build
+#   docker compose run --rm client  (once a client service/script exists for it to call)
+
+services:
+  server:
+    build: .
+    ports:
+      - "9000:9000"   # plain TCP
+      - "9001:9001"   # UDP
+      - "8080:8080"   # HTTP management API
+      - "9443:9443"   # TLS (only reachable if TLS_ENABLED=true and a keystore is mounted)
+    environment:
+      - CLOUDWATCH_ENABLED=false
+      - APP_LOG_PATH=/app/logs/application.log
+    volumes:
+      - transfer-data:/app/data
+      - transfer-logs:/app/logs
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8080/health"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+
+volumes:
+  transfer-data:
+  transfer-logs:

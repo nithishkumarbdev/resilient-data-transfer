@@ -1,0 +1,12 @@
+target/
+docs/
+terraform/
+deploy/app.env
+certs/
+*.p12
+*.jks
+*.crt
+*.pem
+*.key
+.git/
+*.md
