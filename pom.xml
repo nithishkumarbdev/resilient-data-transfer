@@ -1,3 +1,4 @@
+```xml
 <?xml version="1.0" encoding="UTF-8"?>
 <project xmlns="http://maven.apache.org/POM/4.0.0"
          xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
@@ -23,26 +24,30 @@
       <artifactId>protobuf-java</artifactId>
       <version>${protobuf.version}</version>
     </dependency>
-    <!-- Only needed for CloudWatchMetricsPublisher. NOT present/compiled in
-         the sandbox this project was developed in (no Maven Central access
-         there) -- CloudWatchMetricsPublisher.java is unverified until you
-         run `mvn compile` yourself with this dependency resolved. The rest
-         of the application has no compile-time dependency on it: see
-         MetricsPublisherFactory, which loads this class via reflection and
-         falls back to local logging if it's absent or fails to construct. -->
+
+    <!-- Only needed for CloudWatchMetricsPublisher.
+         Not present or compiled in the original development sandbox
+         because Maven Central was inaccessible there.
+         CloudWatchMetricsPublisher.java is unverified until compiled
+         with this dependency resolved.
+         The rest of the application has no compile-time dependency on it.
+         MetricsPublisherFactory loads this class via reflection and falls
+         back to local logging if it is absent or fails to construct. -->
     <dependency>
       <groupId>software.amazon.awssdk</groupId>
       <artifactId>cloudwatch</artifactId>
       <version>${aws.sdk.version}</version>
     </dependency>
-    <!-- Only used by JsonProtobufBenchmark (the Stage 1 research artifact) --
-         the JSON side of that comparison. Not used anywhere in the actual
-         transfer protocol. -->
+
+    <!-- Only used by JsonProtobufBenchmark (the Stage 1 research artifact).
+         Gson provides the JSON side of that comparison.
+         It is not used anywhere in the actual transfer protocol. -->
     <dependency>
       <groupId>com.google.code.gson</groupId>
       <artifactId>gson</artifactId>
       <version>2.10.1</version>
     </dependency>
+
     <dependency>
       <groupId>org.junit.jupiter</groupId>
       <artifactId>junit-jupiter</artifactId>
@@ -53,17 +58,18 @@
 
   <build>
     <extensions>
-      <!-- Detects the OS/arch classifier so the right protoc binary gets pulled -->
+      <!-- Detects the OS/architecture classifier for the correct protoc binary. -->
       <extension>
         <groupId>kr.motd.maven</groupId>
         <artifactId>os-maven-plugin</artifactId>
         <version>1.7.1</version>
       </extension>
     </extensions>
+
     <plugins>
       <!-- Compiles proto/transfer.proto into Java sources under
            target/generated-sources/protobuf before the main build.
-           Requires internet access the first time (downloads protoc). -->
+           Requires internet access on the first run to download protoc. -->
       <plugin>
         <groupId>org.xolstice.maven.plugins</groupId>
         <artifactId>protobuf-maven-plugin</artifactId>
@@ -80,6 +86,7 @@
           </execution>
         </executions>
       </plugin>
+
       <plugin>
         <groupId>org.apache.maven.plugins</groupId>
         <artifactId>maven-surefire-plugin</artifactId>
@@ -88,3 +95,4 @@
     </plugins>
   </build>
 </project>
+```
