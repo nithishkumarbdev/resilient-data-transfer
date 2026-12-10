@@ -3,6 +3,7 @@
 <project xmlns="http://maven.apache.org/POM/4.0.0"
          xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
          xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 http://maven.apache.org/xsd/maven-4.0.0.xsd">
+
   <modelVersion>4.0.0</modelVersion>
 
   <groupId>com.nithish</groupId>
@@ -19,29 +20,27 @@
   </properties>
 
   <dependencies>
+
     <dependency>
       <groupId>com.google.protobuf</groupId>
       <artifactId>protobuf-java</artifactId>
       <version>${protobuf.version}</version>
     </dependency>
 
-    <!-- Only needed for CloudWatchMetricsPublisher.
-         Not present or compiled in the original development sandbox
-         because Maven Central was inaccessible there.
-         CloudWatchMetricsPublisher.java is unverified until compiled
-         with this dependency resolved.
-         The rest of the application has no compile-time dependency on it.
-         MetricsPublisherFactory loads this class via reflection and falls
-         back to local logging if it is absent or fails to construct. -->
+    <!-- CloudWatch metrics publisher dependency.
+         The application uses reflection to load the publisher.
+         If unavailable or initialization fails, local logging is used.
+         The original development sandbox did not have Maven Central access,
+         so the CloudWatch publisher requires independent compilation testing. -->
     <dependency>
       <groupId>software.amazon.awssdk</groupId>
       <artifactId>cloudwatch</artifactId>
       <version>${aws.sdk.version}</version>
     </dependency>
 
-    <!-- Only used by JsonProtobufBenchmark (the Stage 1 research artifact).
-         Gson provides the JSON side of that comparison.
-         It is not used anywhere in the actual transfer protocol. -->
+    <!-- Gson is used only by JsonProtobufBenchmark for the Stage 1
+         JSON versus Protobuf research comparison.
+         It is not used by the actual transfer protocol. -->
     <dependency>
       <groupId>com.google.code.gson</groupId>
       <artifactId>gson</artifactId>
@@ -54,11 +53,14 @@
       <version>5.10.2</version>
       <scope>test</scope>
     </dependency>
+
   </dependencies>
 
   <build>
+
     <extensions>
-      <!-- Detects the OS/architecture classifier for the correct protoc binary. -->
+      <!-- Detects the operating system and architecture
+           to select the appropriate protoc binary. -->
       <extension>
         <groupId>kr.motd.maven</groupId>
         <artifactId>os-maven-plugin</artifactId>
@@ -67,17 +69,19 @@
     </extensions>
 
     <plugins>
-      <!-- Compiles proto/transfer.proto into Java sources under
-           target/generated-sources/protobuf before the main build.
-           Requires internet access on the first run to download protoc. -->
+
+      <!-- Generates Java sources from proto/transfer.proto.
+           Generated sources are placed under target/generated-sources/protobuf. -->
       <plugin>
         <groupId>org.xolstice.maven.plugins</groupId>
         <artifactId>protobuf-maven-plugin</artifactId>
         <version>0.6.1</version>
+
         <configuration>
           <protocArtifact>com.google.protobuf:protoc:${protobuf.version}:exe:${os.detected.classifier}</protocArtifact>
           <protoSourceRoot>${project.basedir}/proto</protoSourceRoot>
         </configuration>
+
         <executions>
           <execution>
             <goals>
@@ -87,12 +91,15 @@
         </executions>
       </plugin>
 
+      <!-- JUnit 5 test execution. -->
       <plugin>
         <groupId>org.apache.maven.plugins</groupId>
         <artifactId>maven-surefire-plugin</artifactId>
         <version>3.2.5</version>
       </plugin>
+
     </plugins>
   </build>
+
 </project>
 ```
