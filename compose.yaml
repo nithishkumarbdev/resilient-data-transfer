@@ -1,0 +1,173 @@
+# ITSM AI Agent - local stack: PostgreSQL, FastAPI backend, dashboard, n8n.
+#
+#   cp .env.example .env     # then set the values marked REQUIRED in the Docker section
+#   docker compose up --build
+#
+# Configuration comes from .env (read by Compose, never baked into an image). Only the
+# variables each service needs are passed to it: n8n never sees the database password,
+# and the backend never sees N8N_ENCRYPTION_KEY.
+#
+# Two kinds of address are used on purpose:
+#   inside the Compose network:  http://backend:8000, database:5432   (n8n, backend)
+#   in your browser:             http://localhost:<port>               (dashboard -> API)
+# A browser cannot resolve the name "backend", so the dashboard is built with the
+# browser-reachable address.
+
+name: itsm-ai-agent
+
+services:
+  database:
+    image: ${POSTGRES_IMAGE:-postgres:16-alpine}
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-itsm}
+      POSTGRES_USER: ${POSTGRES_USER:-itsm}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      # pg_isready answers only once the server accepts connections (not merely "process started").
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    networks: [itsm]
+    # Deliberately no `ports:` - PostgreSQL is reachable only from other containers.
+    # Inspect it with: docker compose exec database psql -U itsm itsm
+
+  backend:
+    build:
+      context: .
+      target: runtime
+    image: itsm-ai-agent-backend:local
+    restart: unless-stopped
+    depends_on:
+      database:
+        condition: service_healthy
+    environment:
+      # The host is the service name "database", never localhost (that would be this container).
+      # Use a URL-safe POSTGRES_PASSWORD (letters and digits): it is placed inside this URL.
+      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-itsm}:${POSTGRES_PASSWORD}@database:5432/${POSTGRES_DB:-itsm}
+      # The single origin the browser's dashboard is served from (CORS).
+      FRONTEND_ORIGIN: http://localhost:${FRONTEND_PORT:-3000}
+      LLM_PROVIDER: ${LLM_PROVIDER:-anthropic}
+      LLM_MODEL: ${LLM_MODEL:-}
+      LLM_API_KEY: ${LLM_API_KEY:-}
+      LLM_TIMEOUT_SECONDS: ${LLM_TIMEOUT_SECONDS:-30}
+      LLM_MAX_RETRIES: ${LLM_MAX_RETRIES:-1}
+      EMBEDDING_PROVIDER: ${EMBEDDING_PROVIDER:-openai}
+      EMBEDDING_MODEL: ${EMBEDDING_MODEL:-}
+      EMBEDDING_API_KEY: ${EMBEDDING_API_KEY:-}
+      EMBEDDING_BASE_URL: ${EMBEDDING_BASE_URL:-https://api.openai.com/v1}
+      EMBEDDING_DIMENSION: ${EMBEDDING_DIMENSION:-1536}
+      EMBEDDING_TIMEOUT_SECONDS: ${EMBEDDING_TIMEOUT_SECONDS:-30}
+      RETRIEVAL_TOP_K: ${RETRIEVAL_TOP_K:-5}
+      RETRIEVAL_MIN_SCORE: ${RETRIEVAL_MIN_SCORE:-0.30}
+      # Empty means /integrations/* answers 503 (disabled), never open.
+      INTEGRATION_API_KEY: ${INTEGRATION_API_KEY:-}
+    ports:
+      - "127.0.0.1:${BACKEND_PORT:-8000}:8000"
+    healthcheck:
+      # The real /health route runs SELECT 1 and returns 503 when the database is unreachable;
+      # urlopen raises on 503, so an API that cannot reach its database is reported unhealthy.
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3)"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    networks: [itsm]
+
+  frontend:
+    build:
+      context: ./frontend
+      args:
+        # Public by definition (it ends up in the JavaScript bundle). Browser-reachable address.
+        VITE_API_BASE_URL: http://localhost:${BACKEND_PORT:-8000}
+    image: itsm-ai-agent-frontend:local
+    restart: unless-stopped
+    depends_on:
+      backend:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:${FRONTEND_PORT:-3000}:8080"
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:8080/ || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 5s
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    networks: [itsm]
+
+  n8n:
+    # The tag is configurable because it must match the n8n version your workflows were built on.
+    image: docker.n8n.io/n8nio/n8n:${N8N_IMAGE_TAG:-1.78.1}
+    restart: unless-stopped
+    depends_on:
+      backend:
+        condition: service_healthy
+    environment:
+      # Encrypts the credentials stored in n8n. Keep it outside Git and back it up: without the
+      # same key, saved credentials cannot be decrypted (for example after deleting the volume).
+      N8N_ENCRYPTION_KEY: ${N8N_ENCRYPTION_KEY:?Set N8N_ENCRYPTION_KEY in .env}
+      N8N_HOST: localhost
+      N8N_PORT: "5678"
+      N8N_PROTOCOL: http
+      # The address callers outside Docker use for webhooks (host port).
+      WEBHOOK_URL: http://localhost:${N8N_PORT:-5678}/
+      GENERIC_TIMEZONE: ${TZ:-UTC}
+      TZ: ${TZ:-UTC}
+      # Read by the workflows through $env (see n8n/README.md). "false" is required for that:
+      # anyone who can edit workflows can then read this container's environment, which is why
+      # only these variables are passed to n8n and no database or API secrets.
+      N8N_BLOCK_ENV_ACCESS_IN_NODE: "false"
+      FASTAPI_BASE_URL: http://backend:8000
+      # n8n calls its own webhook from inside the container, so this is n8n's internal port.
+      N8N_NOTIFY_WEBHOOK_URL: http://localhost:5678/webhook/itsm-notify
+      DASHBOARD_BASE_URL: http://localhost:${FRONTEND_PORT:-3000}
+      SLACK_WEBHOOK_URL: ${SLACK_WEBHOOK_URL:-}
+    ports:
+      - "127.0.0.1:${N8N_PORT:-5678}:5678"
+    volumes:
+      - n8n_data:/home/node/.n8n
+      # The exported workflows, read-only, for `n8n import:workflow` (see README).
+      - ./n8n/workflows:/workflows:ro
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:5678/healthz || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 40s
+    networks: [itsm]
+
+  # Not started by `up`. Runs the real pytest suite against a SEPARATE database named itsm_test:
+  #   docker compose up -d database
+  #   docker compose exec database createdb -U itsm itsm_test      (once)
+  #   docker compose --profile test run --rm backend-test
+  backend-test:
+    profiles: [test]
+    build:
+      context: .
+      target: test
+    image: itsm-ai-agent-backend-test:local
+    depends_on:
+      database:
+        condition: service_healthy
+    environment:
+      TEST_DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-itsm}:${POSTGRES_PASSWORD}@database:5432/itsm_test
+    networks: [itsm]
+
+networks:
+  itsm:
+
+volumes:
+  postgres_data:
+  n8n_data:
