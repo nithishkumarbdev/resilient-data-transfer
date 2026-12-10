@@ -15,7 +15,7 @@ This is a personal engineering project and an independent implementation of stan
 | File integrity monitoring | PASS | `FileIntegrityMonitorTest` (10), e2e step 6 |
 | HTTP management API | PASS | `ManagementApiServerTest` (8), e2e step 5 |
 | UDP with ACK/retry/duplicate/out-of-order handling | PASS | `UdpTransferTest` (8), e2e step 4 |
-| TLS (TLSv1.3, cert + hostname verification) | PASS | `TlsTransferTest` (10), e2e step 3 |
+| TLS (TLSv1.3 preferred, TLSv1.2 also accepted; server-auth only; cert + hostname verification) | PASS | `TlsTransferTest` (10), e2e step 3 |
 | Path-traversal / metadata validation | PASS | `SecurityRegressionTest` (5) — fixed a real bug found this phase |
 | Metrics wiring + structured logging (local) | PASS | `MetricsIntegrationTest` (4), `AppLogTest` (3), `MetricsPublisherFactoryTest` (2) |
 | Graceful shutdown on SIGTERM | PASS (manual) | Verified with a real SIGTERM; not an automated test |
@@ -29,6 +29,20 @@ This is a personal engineering project and an independent implementation of stan
 | Resource limits | PARTIAL | Filename/size/chunk-size validation only — see Limitations |
 
 **Nothing in this repository has been verified on real AWS.** Statuses of PASS mean "executed locally with real output"; they never mean "verified in the cloud."
+
+## Known defects found in the Phase 7 code review
+
+Phase 7 was documentation-only (no application code was changed), but reading the code and running targeted experiments found real problems. They are **not fixed**. Full detail and evidence: `docs/ENGINEERING_WALKTHROUGH.md` section 14, `docs/VALIDATION_EVIDENCE.md`; reproduce with `bash docs/experiments/run-all.sh`.
+
+- **F1 (high):** a single 4-byte frame header claiming ~2 GB kills the plain-TCP accept thread (`OutOfMemoryError`); the process and HTTP API stay up, and later clients report success while their files never arrive.
+- **F2 (high):** a client can name its upload `transfer.wal` and destroy the server's WAL; it can also overwrite any existing file in the output directory. No authentication exists.
+- **F3 (medium-high):** after a crash leaves a truncated WAL tail, the restarted server's new commits are invisible on the next replay (recovery metadata is lost; file bytes are not).
+- **F4:** completion is not counted exactly once; duplicates and resume requests re-run the completion check and inflate counters.
+- **F5:** Terraform dashboard/alarm metric dimensions probably don't match what the application publishes (never tested on AWS).
+- **F6:** the HTTP API ignores the HTTP method (POST/PUT/DELETE return 200); it is unauthenticated and the Terraform security group opens it to the internet.
+- **Also:** no application ACK on TCP, no socket timeouts, whole file loaded into client memory, chunk bounds not validated, resume does not survive a client restart.
+
+Documents: `docs/ENGINEERING_WALKTHROUGH.md` (what the code actually does), `docs/INTERVIEW_PREP.md` (grounded Q&A, decisions, exercises, demo), `docs/VALIDATION_EVIDENCE.md` (what was verified and how).
 
 ## Architecture (as actually implemented)
 
@@ -52,7 +66,7 @@ This is a personal engineering project and an independent implementation of stan
           |                  |              |
           |                  v              v
           |                 WAL        FileIntegrityMonitor
-          |         (fsync before ack)   (WatchService, baseline,
+          |     (data+WAL fsync, then commit)  (WatchService, baseline,
           |                  |            event log, debounce)
           |                  v                    |
           |            File storage               |
@@ -71,9 +85,9 @@ TLS is not a separate transport: `SSLServerSocket.accept()` returns an `SSLSocke
 ## Phase progression
 
 1. **Protobuf + TCP.** Length-prefix framing (TCP is a byte stream), chunking, per-chunk and whole-file SHA-256.
-2. **WAL + crash recovery.** A chunk is acknowledged only after its bytes are fsynced and a `WalChunkCommitted` record is fsynced. On restart the WAL is replayed to rebuild per-transfer state; the resume point is the highest *contiguous* committed chunk.
+2. **WAL + crash recovery.** A chunk counts as committed only after its bytes are fsynced and a `WalChunkCommitted` record is fsynced (on UDP the ACK is sent after that; the TCP path has no application-level acknowledgement at all). On restart the WAL is replayed to rebuild per-transfer state; the resume point is the highest *contiguous* committed chunk.
 3. **File integrity monitoring.** SHA-256 baseline, `WatchService` monitoring with a 250 ms debounce, append-only event log, and an explicit "known transfer activity" mechanism so legitimate transfers don't raise violations.
-4. **HTTP API, UDP, TLS.** Read-only management API; UDP with stop-and-wait reliability; TLS using standard `javax.net.ssl` with hostname verification explicitly enabled.
+4. **HTTP API, UDP, TLS.** Management API that only reads state (the HTTP method is not actually enforced); UDP with stop-and-wait reliability; TLS using standard `javax.net.ssl` with hostname verification explicitly enabled.
 5. **AWS artifacts.** Metrics/logging abstraction (tested locally), plus Terraform/IAM/systemd/CloudWatch Agent artifacts (not executed).
 6. **Hardening.** Security review, end-to-end script, benchmarks, Docker/CI artifacts, graceful shutdown.
 
@@ -1111,7 +1125,7 @@ Negotiated protocol: TLSv1.3
 Negotiated cipher suite: TLS_AES_256_GCM_SHA384
 ```
 
-`TlsContextFactory.PROTOCOL = "TLSv1.3"` requests this explicitly rather
+`TlsContextFactory.PROTOCOL = "TLSv1.3"` makes 1.3 the preferred version (the context also accepts TLSv1.2; 1.1 is rejected) rather
 than hand-picking cipher suites — the JDK's own secure defaults choose
 the cipher.
 
