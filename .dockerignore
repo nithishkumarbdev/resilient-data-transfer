@@ -1,12 +1,31 @@
-target/
-docs/
-terraform/
-deploy/app.env
-certs/
-*.p12
-*.jks
-*.crt
-*.pem
-*.key
-.git/
-*.md
+# Backend build context (repository root). Keep secrets, VCS data and other services' sources out.
+.git
+.gitignore
+.env
+.env.*
+!.env.example
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+*.egg-info/
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Built from their own context / not needed by the backend image
+frontend/
+README.md
+compose.yaml
+Dockerfile
+.dockerignore
+
+# Generated at run time, never baked into an image
+evaluation/reports/*.json
+
+# Editors / OS
+.vscode/
+.idea/
+.DS_Store
